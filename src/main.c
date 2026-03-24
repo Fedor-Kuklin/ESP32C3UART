@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "lwip/err.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -19,10 +20,13 @@
 #include "esp_vfs_usb_serial_jtag.h"
 #include "driver/usb_serial_jtag.h"
 #include <stdarg.h> // for custom vprintf
+#include "modbus_tcp.h"
+#include "mqtt_modbus.h"
+#include "web_server.h"
+#include "uart_comm.h"
 
-// USB log file pointer and original vprintf backup
+// USB log file pointer
 static FILE *usb_log_fp = NULL;
-static int (*orig_log_vprintf)(const char *fmt, va_list ap) = NULL;
 
 // Custom vprintf that writes logs only to USB CDC when available
 static int usb_vprintf(const char *fmt, va_list ap)
@@ -41,22 +45,19 @@ static int usb_vprintf(const char *fmt, va_list ap)
     return 0;
 }
 
-// Подключение модулей
-#include "modbus_tcp.h"
-#include "mqtt_modbus.h"
-#include "web_server.h"
-#include "uart_comm.h"
 
 // Конфигурация UART
 #define UART_PORT_NUM      UART_NUM_0
 #define UART_TX_PIN        21
 #define UART_RX_PIN        20
-#define UART_RTS_PIN       7
-#define UART_CTS_PIN       8
+#define UART_RTS_PIN       2
+#define UART_CTS_PIN       3
 
 // Конфигурация RS485/RS232
 #define RS485_DE_RE_PIN    10
-#define MUX_SEL_PIN        9
+#define MUX_SEL_PIN        4
+
+#define ENABLE_AP          9
 
 // Конфигурация TCP
 #define TCP_PORT           5000
@@ -70,6 +71,30 @@ static const char *TAG = "WiFi_RS485";
 int tcp_clients[TCP_MAX_CLIENTS];
 int tcp_client_count = 0;
 bool rs485_mode = true; // true = RS485, false = RS232
+
+// AP mode state and prototypes
+static volatile bool ap_mode_enabled = false;
+void enable_ap_mode(void);
+void button_monitor_task(void *pvParameters);
+// Объявите глобальную переменную для статуса WiFi (перенесено вверх чтобы функции видели переменную)
+static volatile bool wifi_connected = false;
+static EventGroupHandle_t wifi_event_group;
+
+// Загрузить выбор интерфейса из NVS
+void load_interface_mode_from_nvs(void)
+{
+    nvs_handle_t nvs_handle;
+    if (nvs_open("storage", NVS_READONLY, &nvs_handle) == ESP_OK) {
+        uint8_t mode = 0;
+        if (nvs_get_u8(nvs_handle, "interface_mode", &mode) == ESP_OK) {
+            rs485_mode = (mode != 0);
+            ESP_LOGI(TAG, "Loaded interface mode from NVS: %s", rs485_mode ? "RS485" : "RS232");
+        } else {
+            ESP_LOGI(TAG, "No saved interface mode, using default (RS485)");
+        }
+        nvs_close(nvs_handle);
+    }
+}
 
 // Инициализация GPIO
 void gpio_init(void)
@@ -99,6 +124,19 @@ void gpio_init(void)
     
     // Устанавливаем начальное состояние - всегда RX режим
     gpio_set_level(RS485_DE_RE_PIN, 0); // 0 = RX, 1 = TX
+
+    // Конфигурация для кнопки переключения в AP (active-low, внутренний pull-up)
+    if (ENABLE_AP >= 0) {
+        gpio_config_t ap_btn_conf = {
+            .pin_bit_mask = (1ULL << ENABLE_AP),
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE
+        };
+        gpio_config(&ap_btn_conf);
+        ESP_LOGI(TAG, "AP button configured on GPIO%d (active-low)", ENABLE_AP);
+    }
     
     ESP_LOGI(TAG, "GPIO initialized: RS485_DE_RE=%d (0=RX, 1=TX), MUX_SEL=%d", 
              RS485_DE_RE_PIN, MUX_SEL_PIN);
@@ -113,7 +151,7 @@ void uart_init(void)
     uart_driver_delete(UART_PORT_NUM);
     vTaskDelay(100 / portTICK_PERIOD_MS);
     
-    // Конфигурация UART
+    // Конфигурация UART — используем значения по умолчанию, но затем пробуем загрузить из NVS
     uart_config_t uart_config = {
         .baud_rate = 9600,
         .data_bits = UART_DATA_8_BITS,
@@ -123,6 +161,50 @@ void uart_init(void)
         .rx_flow_ctrl_thresh = 122,
         .source_clk = UART_SCLK_DEFAULT
     };
+
+    // Попробуем прочитать сохранённые параметры порта из NVS
+    nvs_handle_t nvs_handle;
+    if (nvs_open("storage", NVS_READONLY, &nvs_handle) == ESP_OK) {
+        uint32_t baud = 0;
+        int32_t data_bits = 0;
+        char parity_buf[8] = {0};
+        int32_t stop_bits = 0;
+        uint8_t rtscts = 0;
+        size_t parity_len = sizeof(parity_buf);
+
+        if (nvs_get_u32(nvs_handle, "port_baud", &baud) == ESP_OK && baud != 0) {
+            uart_config.baud_rate = baud;
+            ESP_LOGI(TAG, "Loaded baud from NVS: %u", baud);
+        }
+        if (nvs_get_i32(nvs_handle, "port_data_bits", &data_bits) == ESP_OK) {
+            uart_config.data_bits = (data_bits == 7) ? UART_DATA_7_BITS : UART_DATA_8_BITS;
+            ESP_LOGI(TAG, "Loaded data bits from NVS: %d", data_bits);
+        }
+        if (nvs_get_str(nvs_handle, "port_parity", parity_buf, &parity_len) == ESP_OK) {
+            if (strcmp(parity_buf, "even") == 0) uart_config.parity = UART_PARITY_EVEN;
+            else if (strcmp(parity_buf, "odd") == 0) uart_config.parity = UART_PARITY_ODD;
+            else uart_config.parity = UART_PARITY_DISABLE;
+            ESP_LOGI(TAG, "Loaded parity from NVS: %s", parity_buf);
+        }
+        if (nvs_get_i32(nvs_handle, "port_stop_bits", &stop_bits) == ESP_OK) {
+            uart_config.stop_bits = (stop_bits == 2) ? UART_STOP_BITS_2 : UART_STOP_BITS_1;
+            ESP_LOGI(TAG, "Loaded stop bits from NVS: %d", stop_bits);
+        }
+        if (nvs_get_u8(nvs_handle, "port_rtscts", &rtscts) == ESP_OK) {
+            if (rtscts) {
+                uart_config.flow_ctrl = UART_HW_FLOWCTRL_CTS_RTS;
+                uart_config.rx_flow_ctrl_thresh = 122;
+            } else {
+                uart_config.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+                uart_config.rx_flow_ctrl_thresh = 0;
+            }
+            ESP_LOGI(TAG, "Loaded RTS/CTS from NVS: %d", rtscts);
+        }
+
+        nvs_close(nvs_handle);
+    } else {
+        ESP_LOGI(TAG, "No saved port settings in NVS, using defaults");
+    }
     
     // Устанавливаем параметры
     ESP_ERROR_CHECK(uart_param_config(UART_PORT_NUM, &uart_config));
@@ -214,6 +296,9 @@ void uart_read_task(void *pvParameters)
             if (len > 0) {
                 total_bytes_received += len;
                 
+                // Добавляем запись в веб-лог (UI монитор)
+                web_uart_log_add("RX", data, len);
+
                 ESP_LOGI(TAG, "UART RX: %d bytes", len);
                 ESP_LOG_BUFFER_HEXDUMP(TAG, data, len, ESP_LOG_INFO);
 
@@ -346,6 +431,8 @@ void tcp_server_task(void *pvParameters)
             close(client_sock);
         }
         
+        esp_task_wdt_reset(); // Еще раз сбрасываем перед следующей итерацией
+        taskYIELD(); // Даем chance другим задачам выполняться
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 }
@@ -389,7 +476,7 @@ void tcp_read_task(void *pvParameters)
         }
         
         tv.tv_sec = 0;
-        tv.tv_usec = 100000; // 100ms timeout
+        tv.tv_usec = 500000; // 500ms timeout (было 100ms)
         
         int activity = select(max_fd + 1, &readfds, NULL, NULL, &tv);
         
@@ -426,6 +513,10 @@ void tcp_read_task(void *pvParameters)
                         tcp_clients[i] = -1;
                         tcp_client_count--;
                     }
+                    
+                    // Сбрасываем watchdog  и даем chance другим задачам
+                    esp_task_wdt_reset();
+                    taskYIELD();
                 }
             }
         } else {
@@ -434,6 +525,7 @@ void tcp_read_task(void *pvParameters)
         }
         
         esp_task_wdt_reset(); // Еще раз сбрасываем перед следующей итерацией
+        taskYIELD(); // Даем chance другим задачам
     }
 }
 
@@ -442,7 +534,7 @@ void usb_cdc_init(void) {
     ESP_LOGI(TAG, "Initializing USB Serial JTAG...");
     
     // Конфигурация драйвера USB Serial JTAG
-    const usb_serial_jtag_driver_config_t driver_config = {
+    usb_serial_jtag_driver_config_t driver_config = {
         .tx_buffer_size = 512,
         .rx_buffer_size = 512,
     };
@@ -454,14 +546,14 @@ void usb_cdc_init(void) {
         return;
     }
     
-    // Используем VFS для USB Serial JTAG (правильное название функции)
+    // Используем VFS для USB Serial JTAG
     ret = esp_vfs_dev_usb_serial_jtag_register();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to setup VFS for USB Serial JTAG: %s", esp_err_to_name(ret));
         return;
     }
     
-    // Устанавливаем окончания строк (используем новые функции)
+    // Устанавливаем окончания строк
     esp_vfs_dev_usb_serial_jtag_set_rx_line_endings(ESP_LINE_ENDINGS_CR);
     esp_vfs_dev_usb_serial_jtag_set_tx_line_endings(ESP_LINE_ENDINGS_CRLF);
 
@@ -488,12 +580,103 @@ void usb_cdc_init(void) {
 }
 
 
+// Switch WiFi to AP mode with static IP and given SSID/password
+void enable_ap_mode(void)
+{
+    if (ap_mode_enabled) return;
+
+    ESP_LOGI(TAG, "enable_ap_mode: Switching to AP mode (button long-press)");
+
+    // Stop WiFi if running
+    esp_wifi_stop();
+
+    // Create default AP netif (if not already created)
+    esp_netif_create_default_wifi_ap();
+    esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (ap_netif != NULL) {
+        // Configure static IP 192.168.1.1/24
+        esp_netif_dhcps_stop(ap_netif);
+        esp_netif_ip_info_t ip_info;
+        IP4_ADDR(&ip_info.ip, 192, 168, 1, 1);
+        IP4_ADDR(&ip_info.gw, 192, 168, 1, 1);
+        IP4_ADDR(&ip_info.netmask, 255, 255, 255, 0);
+        esp_err_t r = esp_netif_set_ip_info(ap_netif, &ip_info);
+        if (r != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to set AP IP info: %s", esp_err_to_name(r));
+        }
+        esp_netif_dhcps_start(ap_netif);
+    } else {
+        ESP_LOGW(TAG, "AP netif handle not found; static IP may not be applied");
+    }
+
+    // AP config
+    wifi_config_t ap_config = {0};
+    const char *ap_ssid = "ESP32C3";
+    const char *ap_pass = "111111"; // user-specified password
+    strncpy((char*)ap_config.ap.ssid, ap_ssid, sizeof(ap_config.ap.ssid)-1);
+    ap_config.ap.ssid_len = 0;
+    strncpy((char*)ap_config.ap.password, ap_pass, sizeof(ap_config.ap.password)-1);
+    ap_config.ap.channel = 1;
+    ap_config.ap.max_connection = 4;
+    ap_config.ap.beacon_interval = 100;
+
+    // If password too short for WPA, fall back to open auth and log warning
+    if (strlen(ap_pass) < 8) {
+        ap_config.ap.authmode = WIFI_AUTH_OPEN;
+        ESP_LOGW(TAG, "AP password too short for WPA, starting open network (password ignored)");
+    } else {
+        ap_config.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+    }
+
+    // use APSTA so STA interface is still present (needed for later configuration)
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
+    esp_err_t start_ret = esp_wifi_start();
+    if (start_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start WiFi AP: %s", esp_err_to_name(start_ret));
+        return;
+    }
+
+    ap_mode_enabled = true;
+    wifi_connected = false;
+    ESP_LOGI(TAG, "AP started: SSID='%s', IP=192.168.1.1/24", ap_ssid);
+}
+
+
+// Button monitor task: long-press (>5s) on ENABLE_AP (active-low) switches to AP
+void button_monitor_task(void *pvParameters)
+{
+    const TickType_t poll_delay = pdMS_TO_TICKS(200);
+    const int64_t required_ms = 5000;
+    int64_t pressed_ms = 0;
+
+    ESP_LOGI(TAG, "Button monitor task started on GPIO%d", ENABLE_AP);
+
+    while (1) {
+        int level = gpio_get_level(ENABLE_AP);
+        if (level == 0) { // pressed (active-low)
+            pressed_ms += 200;
+            if (pressed_ms >= required_ms) {
+                // trigger once
+                if (!ap_mode_enabled) {
+                    enable_ap_mode();
+                }
+                // wait for release to allow re-trigger
+                while (gpio_get_level(ENABLE_AP) == 0) {
+                    vTaskDelay(poll_delay);
+                }
+                pressed_ms = 0;
+            }
+        } else {
+            pressed_ms = 0;
+        }
+        vTaskDelay(poll_delay);
+    }
+}
+
+
 void wait_for_wifi_connection(void);
 void uart_test_task(void *pvParameters);
-
-// Объявите глобальную переменную для статуса WiFi
-static volatile bool wifi_connected = false;
-static EventGroupHandle_t wifi_event_group;
 
 // Обработчик событий WiFi (неблокирующий)
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
@@ -558,18 +741,48 @@ void wifi_init(void)
                                                        NULL,
                                                        NULL));
     
-    // Конфигурация WiFi
-    wifi_config_t wifi_config = {
-        .sta = {
-            .ssid = "Keenetic-7422",
-            .password = "uPbkZw3T",
-            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
-            .pmf_cfg = {
-                .capable = true,
-                .required = false
-            },
-        },
-    };
+    // Конфигурация WiFi: пытаемся загрузить из NVS, иначе используем значения по умолчанию
+    wifi_config_t wifi_config = { 0 };
+
+    // Значения по умолчанию
+    const char *def_ssid = "Keenetic-7422";
+    const char *def_pass = "uPbkZw3T";
+
+    // Буферы для чтения из NVS
+    char ssid_buf[33] = {0};
+    char pass_buf[65] = {0};
+    size_t ssid_len = sizeof(ssid_buf);
+    size_t pass_len = sizeof(pass_buf);
+
+    nvs_handle_t nvs_handle;
+    if (nvs_open("storage", NVS_READONLY, &nvs_handle) == ESP_OK) {
+        if (nvs_get_str(nvs_handle, "wifi_ssid", ssid_buf, &ssid_len) == ESP_OK) {
+            strncpy((char*)wifi_config.sta.ssid, ssid_buf, sizeof(wifi_config.sta.ssid)-1);
+            ESP_LOGI(TAG, "Loaded SSID from NVS: %s", ssid_buf);
+        } else {
+            strncpy((char*)wifi_config.sta.ssid, def_ssid, sizeof(wifi_config.sta.ssid)-1);
+            ESP_LOGI(TAG, "Using default SSID: %s", def_ssid);
+        }
+
+        if (nvs_get_str(nvs_handle, "wifi_pass", pass_buf, &pass_len) == ESP_OK) {
+            strncpy((char*)wifi_config.sta.password, pass_buf, sizeof(wifi_config.sta.password)-1);
+            ESP_LOGI(TAG, "Loaded WiFi password from NVS (hidden)");
+        } else {
+            strncpy((char*)wifi_config.sta.password, def_pass, sizeof(wifi_config.sta.password)-1);
+            ESP_LOGI(TAG, "Using default WiFi password");
+        }
+
+        nvs_close(nvs_handle);
+    } else {
+        // Не удалось открыть NVS — используем значения по умолчанию
+        strncpy((char*)wifi_config.sta.ssid, def_ssid, sizeof(wifi_config.sta.ssid)-1);
+        strncpy((char*)wifi_config.sta.password, def_pass, sizeof(wifi_config.sta.password)-1);
+        ESP_LOGW(TAG, "NVS open failed, using default WiFi credentials");
+    }
+
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.pmf_cfg.required = false;
     
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -689,11 +902,23 @@ void app_main(void)
     // Регистрируем главный таск в WDT, чтобы esp_task_wdt_reset() не печатал "task not found"
     // esp_task_wdt_add(xTaskGetCurrentTaskHandle());
     
+    // Инициализация NVS ранняя, чтобы можно было читать сохранённые настройки порта
+    esp_err_t nvs_ret = nvs_flash_init();
+    if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+
     usb_cdc_init();
     ESP_LOGI(TAG, "=== ESP32-C3 WiFi to RS485/RS232 Converter ===");
     
+    // Загружаем выбор интерфейса из NVS
+    load_interface_mode_from_nvs();
+    
     // Инициализация
     gpio_init();
+    // Запускаем таск мониторинга кнопки переключения в AP (длинное нажатие >5s)
+    xTaskCreate(button_monitor_task, "btn_mon", 2048, NULL, 6, NULL);
     uart_init();
     uart_comm_init();
 

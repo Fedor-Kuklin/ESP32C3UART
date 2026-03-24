@@ -6,7 +6,7 @@
 
 // Конфигурация
 #define RS485_DE_RE_PIN    10
-#define MUX_SEL_PIN        9
+#define MUX_SEL_PIN        4
 #define UART_PORT_NUM      UART_NUM_0
 
 // Структура для Modbus RTU запроса

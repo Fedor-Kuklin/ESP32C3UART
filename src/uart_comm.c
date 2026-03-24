@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 
 #include "mqtt_modbus.h" // содержит определения RS485_DE_RE_PIN и UART_PORT_NUM, rs485_mode
+#include "web_server.h"
 
 static const char *TAG = "UART_COMM";
 
@@ -138,8 +139,19 @@ static void uart_tx_task(void *pvParameters)
                 ESP_LOGI(TAG, "DE re-asserted before write: %d (id=%u)", gpio_get_level(RS485_DE_RE_PIN), item.id);
             }
 
+            // Дополнительная диагностика: покажем адрес буфера и простую контрольную сумму
+            uint32_t checksum = 0;
+            for (size_t ci = 0; ci < item.len; ci++) checksum += item.data[ci];
+            ESP_LOGI(TAG, "TX buffer ptr=%p len=%d checksum=0x%08X (id=%u)", item.data, item.len, checksum, item.id);
+
             int written = uart_write_bytes(UART_PORT_NUM, (const char *)item.data, item.len);
             ESP_LOGI(TAG, "uart_write_bytes returned: %d (id=%u)", written, item.id);
+            if (written != (int)item.len) {
+                ESP_LOGW(TAG, "uart_write_bytes wrote %d of %d bytes (id=%u)", written, (int)item.len, item.id);
+            }
+
+            // Логируем отправленные байты в веб-монитор
+            web_uart_log_add("TX", item.data, item.len);
 
             // Дожидаемся пока все данные уйдут из UART
             TickType_t timeout = pdMS_TO_TICKS(200 + item.len * 5);
@@ -279,4 +291,20 @@ bool uart_send_data(const uint8_t *data, size_t len, TickType_t wait_ticks, uint
     ESP_LOGD(TAG, "uart_send_data: enqueued id=%u len=%d", item.id, len);
 
     return true;
+}
+
+// Прочитать доступные данные из UART
+size_t uart_read_data(uint8_t *buf, size_t max_len)
+{
+    if (buf == NULL || max_len == 0) return 0;
+    
+    // Неблокирующее чтение из UART
+    size_t len = uart_read_bytes(UART_PORT_NUM, buf, max_len, 0);
+    
+    if (len > 0) {
+        ESP_LOGD(TAG, "UART RX: %d bytes", len);
+        ESP_LOG_BUFFER_HEXDUMP(TAG, buf, len, ESP_LOG_DEBUG);
+    }
+    
+    return len;
 }

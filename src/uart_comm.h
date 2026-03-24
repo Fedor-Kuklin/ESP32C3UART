@@ -21,4 +21,8 @@ uint32_t uart_comm_get_last_tx_id(void);
 // Возвращает true, если сейчас идёт передача (DE=1 и байты ещё идут), используется для координации с задачей чтения
 bool uart_comm_is_tx_active(void);
 
+// Прочитать доступные данные из UART в буфер (неблокирующее чтение)
+// Возвращает количество прочитанных байт
+size_t uart_read_data(uint8_t *buf, size_t max_len);
+
 #endif // UART_COMM_H

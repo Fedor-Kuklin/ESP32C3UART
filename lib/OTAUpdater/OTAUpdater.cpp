@@ -38,10 +38,17 @@ static void sendPlain(AsyncWebServerRequest *request, int code, const String &ms
 
 static void sendHtmlMessage(AsyncWebServerRequest *request, int code, const String &title, const String &msg, bool rebootSoon) {
   if (!request) return;
-  String page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>" + title + "</title></head><body style='font-family:Arial,sans-serif;padding:20px;'>";
+  String page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>" + title + "</title>" \
+               "<style>:root{--primary:#3498db;--success:#2ecc71;--danger:#e74c3c;--bg:#f0f0f0;--text:#333;}*{box-sizing:border-box;}" \
+               "body{font-family:Arial,Helvetica,sans-serif;margin:20px;background:var(--bg);color:var(--text);} " \
+               " .btn{padding:8px 12px;border:none;border-radius:4px;cursor:pointer;transition:background-color .2s,transform .1s;} " \
+               " .btn.primary{background:var(--primary);color:#fff;} " \
+               " a.btn{display:inline-block;text-decoration:none;} " \
+               " a.btn:hover,button.btn:hover{transform:translateY(-1px);} " \
+               " a.btn:active,button.btn:active{transform:scale(.98);}</style></head><body>";
   page += "<h2>" + title + "</h2>";
   page += "<p>" + msg + "</p>";
-  page += "<p><a href=\"http://"+ String("10.9.8.113:80") + "\"\">Главная страница</a> &nbsp; </p>";
+page += "<p><a class='btn' href=\"http://"+ String("10.9.8.113:80") + "\"">Главная страница</a> &nbsp; </p>";
 //   page += "<a href=\"http://" + String(""/*placeholder*/ ) + "\">Home</a></p>";
   if (rebootSoon) page += "<p>Устройство перезагрузится через несколько секунд...</p>";
   page += "</body></html>";
@@ -64,14 +71,21 @@ static void scheduleRestart(uint32_t ms) {
 static String buildForm(const char *title, const char *action, bool warn) {
   String page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>";
   page += title;
-  page += "</title></head><body>";
+  page += "</title>" \
+          "<style>:root{--primary:#3498db;--success:#2ecc71;--danger:#e74c3c;--bg:#f0f0f0;--text:#333;}*{box-sizing:border-box;}" \
+          "body{font-family:Arial,Helvetica,sans-serif;margin:20px;background:var(--bg);color:var(--text);} " \
+          " .btn{padding:8px 12px;border:none;border-radius:4px;cursor:pointer;transition:background-color .2s,transform .1s;} " \
+          " .btn.primary{background:var(--primary);color:#fff;} " \
+          " a.btn{display:inline-block;text-decoration:none;} " \
+          " a.btn:hover,button.btn:hover{transform:translateY(-1px);} " \
+          " a.btn:active,button.btn:active{transform:scale(.98);}</style></head><body>";
   page += "<h3>Upload firmware</h3>";
   if (warn) page += "<p style='color:red;'>Use only for testing. This allows uploads without Content-Length.</p>";
   page += "<form method='POST' action='";
   page += action;
   page += "' enctype='multipart/form-data'>";
   page += "<input type='file' name='update'>";
-  page += "<input type='submit' value='Upload'>";
+  page += "<input type='submit' class='btn primary' value='Upload'>";
   page += "</form>";
   // status area + polling script
   page += "<div id='otaStatus' style='margin-top:12px;font-family:monospace;'></div>";
